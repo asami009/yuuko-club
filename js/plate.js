@@ -34,7 +34,7 @@
     var p = recipe.plate || {}; var R = rng(hash(recipe.key || recipe.name || 'x'));
     var dish = p.dish || 'plate';
     var items = (p.items || []).map(function (id) { var lk = lookOf(id); return lk ? { id: id, color: lk[0], shape: lk[1] } : null; }).filter(Boolean);
-    var out = '<svg viewBox="0 0 120 120" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="' + (recipe.name || '') + 'のイメージ図">';
+    var out = '<svg viewBox="0 0 120 120" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="' + String(recipe.name || '').replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }) + 'のイメージ図">';
     var cx = 60, cy = 64, rx = 50, ry = 38, inner = 0.78;
     var glaze = p.glaze || '#d9b88a';
     if (dish === 'bowl') {

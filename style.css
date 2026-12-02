@@ -118,6 +118,9 @@ label.field { display: block; margin: 12px 0 4px; font-weight: 600; font-size: 1
 .dish .name { font-size: 18px; font-weight: 700; line-height: 1.35; background: none; border: 0; padding: 0; text-align: left; }
 .dish .meta { font-size: 13px; color: var(--sub); }
 .dish .acts { display: flex; gap: 6px; margin-top: 4px; flex-wrap: wrap; }
+.fixbox { margin-top: 12px; padding: 12px; border-radius: 12px; background: var(--chip); }
+.fixguess { margin-top: 8px; font-size: 15px; line-height: 1.6; }
+.fixguess .muted { margin-top: 2px; }
 .tag { display: inline-block; font-size: 12px; padding: 1px 8px; border-radius: 999px; background: var(--chip); color: var(--sub); margin-right: 4px; white-space: nowrap; }
 .tag.good { background: var(--green-soft); color: var(--green); }
 .tag.combo { background: var(--accent-soft); color: var(--accent); }

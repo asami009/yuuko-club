@@ -1233,9 +1233,13 @@
     return { s: s, block: block };
   }
 
+  // ☆（必ず使う）の重み。候補の点数に足す分・献立を組むときに足す分
+  // 献立を組むときの加点は、ほかのどの減点（最近作った・同じ主菜など）よりも大きくして、☆が入ることを最優先にする
+  var STAR_W = 60, STAR_PICK = 500, STAR_MENU = 1000;
   function candidates(slot, ctx, R) {
     var inv = ctx.inventory || []; var invSet = toSet(inv); var star = toSet(ctx.starred || []);
     var omakase = ctx.mode === 'omakase';
+    var starW = omakase ? 10 : STAR_W; // おまかせのときは冷蔵庫を使わないので、☆は今までどおり少しだけ
     var pantry = (ctx.prefs && ctx.prefs.pantry) || null;
     var out = [];
     var invProt = inv.filter(function (id) { return ING[id] && ING[id].role === 'protein'; });
@@ -1280,9 +1284,11 @@
           used.push(id);
           var have = ctx.amounts && ctx.amounts[id];
           var low = have != null && have < needOf(id) * 0.5; // 手持ちが必要量の半分もないときは、加点を小さく
-          s += (low ? 3 : 12) + (star[id] ? 10 : 0) - (low ? 4 : 0);
+          s += (low ? 3 : 12) + (star[id] ? starW : 0) - (low ? 4 : 0);
         } else if (!omakase) { buys.push(id); s -= (ING[id].role === 'protein' ? 14 : 9); }
       });
+      // クリーム煮は牛乳を煮汁に使う（冷蔵庫の牛乳を使う料理として数える）
+      if (SAUCE[spec.sauce].liquid === 'milk' && invSet.milk) { used.push('milk'); s += 12 + (star.milk ? starW : 0); }
       s -= info.missingSea.length * 3;
       if (spec.slot === 'soup' && info.ids.filter(function (id) { return id !== 'aonegi'; }).length >= 2) s += 3;
       s += hs.s;
@@ -1355,7 +1361,7 @@
       if (excludedReason(info, ctx)) return;
       var hs = historyScore(info, rc.key, ctx); if (hs.block) return;
       var s = 0;
-      rc.uses.forEach(function (id) { s += 12 + (star[id] ? 10 : 0); });
+      rc.uses.forEach(function (id) { s += 12 + (star[id] ? starW : 0); });
       rc.ingredients.forEach(function (i) {
         var have = ctx.amounts && i.id && ctx.amounts[i.id];
         if (have == null || !i.g) return;
@@ -1376,7 +1382,7 @@
       if (excludedReason(info, ctx)) return;
       var hs = historyScore(info, ru.key, ctx); if (hs.block) return;
       var s = 6;
-      ru.uses.forEach(function (id) { s += 12 + (star[id] ? 10 : 0); });
+      ru.uses.forEach(function (id) { s += 12 + (star[id] ? starW : 0); });
       if (!omakase && ru.uses.length === 0) s -= 30;
       s += hs.s + R() * 6;
       out.push({ kind: 'user', key: ru.key, s: s, used: ru.uses, buys: [], info: info, recipe: ru });
@@ -1390,78 +1396,202 @@
     return buildCombo(c.spec, ctx);
   }
 
+  // 決まっている主菜を、献立の候補の形にする
+  function fixedCandidate(dish) {
+    return { kind: 'fixed', key: dish.key, s: 0, used: dish.uses.slice(), buys: [], recipe: dish,
+      info: { ids: dish.ids.slice(), base: dish.base, mainId: dish.mainId, genre: dish.genre, amakara: dish.amakara, mainVeg: null } };
+  }
+
   // 献立を3案まで返す
   E.suggest = function (ctx) {
     ctx = ctx || {};
     var R = rng(ctx.seed != null ? ctx.seed : Date.now());
     var style = ctx.style || 'full';
-    var mains = candidates('main', ctx, R);
-    var sides = style === 'full' || style === 'main_side' ? candidates('side', ctx, R) : [];
-    var soups = style === 'full' || style === 'main_soup' ? candidates('soup', ctx, R) : [];
+    var fixedMode = /^fixed/.test(style); // 主菜は決まってる（fixed_side＝副菜だけ／fixed_side_soup＝副菜＋汁物）
+    var fixedDish = fixedMode ? E.fixedDish(ctx.fixedMain, ctx) : null;
+    if (fixedMode && !fixedDish) return { menus: [], message: '決まっている主菜の名前を入れてください' };
+    var mains = fixedMode ? [fixedCandidate(fixedDish)] : candidates('main', ctx, R);
+    var sides = style === 'full' || style === 'main_side' || fixedMode ? candidates('side', ctx, R) : [];
+    var soups = style === 'full' || style === 'main_soup' || style === 'fixed_side_soup' ? candidates('soup', ctx, R) : [];
     var amLimit = ctx.prefs && ctx.prefs.tastes && ctx.prefs.tastes.amakaraLimit;
+    var inv = ctx.inventory || [];
+    // ☆を付けた食材は、3案ぜんぶに必ず入れる（冷蔵庫の食材から考えるときだけ）
+    var stars = ctx.mode === 'omakase' ? [] : uniq((ctx.starred || []).filter(function (id) { return ING[id] && inv.indexOf(id) >= 0; }));
+    var starSet = toSet(stars);
     var topMains = mains.slice(0, 40);
+    // ☆の食材を使う主菜は、点数の順位にかかわらず候補に入れておく
+    stars.forEach(function (id) { var k = 0; mains.forEach(function (mc) { if (k < 8 && mc.used.indexOf(id) >= 0) { k++; if (topMains.indexOf(mc) < 0) topMains.push(mc); } }); });
     var usedKeys = {}, usedProt = {}, usedSauce = {}, usedVeg = {};
     var sauceOf = function (c) { return c.kind === 'combo' ? c.spec.sauce : c.key; };
     var vegMain = function (c) { return c.info.mainVeg || ((c.info.ids || []).filter(function (id) { return ING[id] && ING[id].role === 'veg'; })[0]); };
-    var picked = [];
+    var vegOf = function (x) { return x._veg || (x._veg = (x.info.ids || []).filter(function (id) { return ING[id] && ING[id].role === 'veg'; })); };
+    var addSet = function (set, ids) { var o = {}; Object.keys(set).forEach(function (k) { o[k] = 1; }); (ids || []).forEach(function (id) { o[id] = 1; }); return o; };
+    // 副菜・汁物の1品の点数（mc＝主菜、other＝ほかに決まった品、usedSet＝献立ですでに使う食材）
+    // strict＝3案で同じ副菜・汁物を出さない（主菜が決まっている日と、☆のために同じ主菜をもう一度使うとき）
+    var dishScore = function (c, mc, other, usedSet, list, strict) {
+      var s = c.s;
+      c.used.forEach(function (id) {
+        if (usedSet[id]) s -= 12 + (starSet[id] ? STAR_W : 0); // すでに使った食材の分は加点しない
+        else if (starSet[id]) s += STAR_PICK;                     // まだ入っていない☆の食材を使う
+      });
+      // 同じ野菜が何品にも入ると飽きるので、主菜・副菜・汁物で重なる野菜は少し減点（決まった主菜とは強めに）
+      var cv = vegOf(c);
+      [mc].concat(other).forEach(function (o) { if (!o) return; var ov = vegOf(o); var w = fixedMode && o === mc ? 15 : 8; cv.forEach(function (id) { if (ov.indexOf(id) >= 0) s -= w; }); });
+      if (usedKeys[c.key]) s -= strict ? 200 : 18;
+      if (usedSauce[sauceOf(c)]) s -= fixedMode ? 15 : 8;
+      // 主菜と同じ味付けは避ける（主菜が決まっている日は、☆を入れるため以外には出さない。3案で同じ品が出るよりも優先）
+      if (c.info.base && c.info.base === mc.info.base) s -= fixedMode ? 300 : 12;
+      other.forEach(function (o) { if (o && o.info.base === c.info.base) s -= 8; });
+      if (amLimit && c.info.amakara && (mc.info.amakara || other.some(function (o) { return o && o.info.amakara; }))) s -= 25;
+      [mc].concat(other).forEach(function (o) {
+        if (!o) return;
+        if (c.info.mainId && o.info.mainId && c.info.mainId === o.info.mainId) s -= 20;
+        if (family(c.info.mainId) && family(c.info.mainId) === family(o.info.mainId)) s -= fixedMode && o === mc ? 300 : 15; // 肉・魚の種類のかぶり
+      });
+      if (list === soups) {
+        var g = mc.info.genre, sg = c.info.genre;
+        if (g === sg) s += 4; else if ((g === '和' && sg === '洋') || (g === '洋' && sg === '和')) s -= 4;
+        if (mc.recipe && (mc.recipe.classicId || mc.recipe.fixedClassic) === 'c_curry' && c.info.base === 'miso') s -= 6;
+      }
+      return s;
+    };
+    var pick = function (list, mc, other, usedSet, strict) {
+      var b = null;
+      for (var i = 0; i < list.length && i < 300; i++) { var s = dishScore(list[i], mc, other, usedSet, list, strict); if (!b || s > b.s) b = { s: s, c: list[i] }; }
+      return b;
+    };
+    var finish = function (mc, base, side, soup) {
+      var menu = { s: base + (side ? side.s : 0) + (soup ? soup.s : 0), base: base, main: mc, side: side ? side.c : null, soup: soup ? soup.c : null };
+      var got = {}; [menu.main, menu.side, menu.soup].forEach(function (c) { if (c) c.used.forEach(function (id) { if (starSet[id]) got[id] = 1; }); });
+      menu.covered = Object.keys(got).length;
+      menu.total = menu.s + menu.covered * STAR_MENU; // ☆が入る数をいちばん大事にする
+      return menu;
+    };
+    // いつもの決め方：副菜を決めてから汁物
+    var greedy = function (mc, base, strict) {
+      var U = toSet(mc.used);
+      var bs = sides.length ? pick(sides, mc, [], U, strict) : null;
+      var bp = soups.length ? pick(soups, mc, [bs && bs.c], bs ? addSet(U, bs.c.used) : U, strict) : null;
+      var m = finish(mc, base, bs, bp); m.strict = strict;
+      return m;
+    };
+    // ☆が入りきらなかったとき：☆を使う副菜（または汁物）を先に決めてから、もう一方を選び直す。
+    // 作った組み合わせは全部 out に足す（いちばん良い物だけにすると、前の案と同じになったときに次の手がなくなる）
+    var repair = function (m, out) {
+      var mc = m.main, U = toSet(mc.used), strict = m.strict;
+      var miss = stars.filter(function (id) { return !U[id]; });
+      var has = function (c) { return c.used.some(function (id) { return miss.indexOf(id) >= 0; }); };
+      sides.filter(has).slice(0, 6).forEach(function (sc) {
+        var bs = { s: dishScore(sc, mc, [], U, sides, strict), c: sc };
+        var bp = soups.length ? pick(soups, mc, [sc], addSet(U, sc.used), strict) : null;
+        var t = finish(mc, m.base, bs, bp); t.strict = strict; out.push(t);
+      });
+      soups.filter(has).slice(0, 6).forEach(function (pc) {
+        var bs = sides.length ? pick(sides, mc, [pc], addSet(U, pc.used), strict) : null;
+        var bp = { s: dishScore(pc, mc, [bs && bs.c], bs ? addSet(U, bs.c.used) : U, soups, strict), c: pc };
+        var t = finish(mc, m.base, bs, bp); t.strict = strict; out.push(t);
+      });
+    };
+    var picked = [], seen = {};
     // 1案ずつ決める。前の案で使った副菜・汁物・主役はなるべく使わない
     for (var round3 = 0; round3 < 3; round3++) {
-      var bestMenu = null;
+      var menus = [];
       topMains.forEach(function (mc) {
-        if (usedKeys[mc.key]) return;
-        var usedSet = toSet(mc.used);
-        var menu = { s: mc.s - (usedProt[family(mc.info.mainId) || mc.info.mainId] ? 15 : 0) - (usedVeg[vegMain(mc)] ? 10 : 0) - (usedSauce[sauceOf(mc)] ? 8 : 0), main: mc, side: null, soup: null };
-        var pick = function (list, other) {
-          var b = null;
-          for (var i = 0; i < list.length && i < 300; i++) {
-            var c = list[i]; var s = c.s;
-            var newUse = c.used.filter(function (id) { return !usedSet[id]; }).length;
-            s -= (c.used.length - newUse) * 12; // すでに使った食材の分は加点しない
-            // 同じ野菜が何品にも入ると飽きるので、主菜・副菜・汁物で重なる野菜は少し減点
-            var vegOf = function (x) { return (x.info.ids || []).filter(function (id) { return ING[id] && ING[id].role === 'veg'; }); };
-            var cv = vegOf(c); [mc].concat(other).forEach(function (o) { if (!o) return; var ov = vegOf(o); cv.forEach(function (id) { if (ov.indexOf(id) >= 0) s -= 8; }); });
-            if (usedKeys[c.key]) s -= 18;
-            if (usedSauce[sauceOf(c)]) s -= 8;
-            if (c.info.base === mc.info.base) s -= 12;
-            other.forEach(function (o) { if (o && o.info.base === c.info.base) s -= 8; });
-            if (amLimit && c.info.amakara && (mc.info.amakara || other.some(function (o) { return o && o.info.amakara; }))) s -= 25;
-            [mc].concat(other).forEach(function (o) {
-              if (!o) return;
-              if (c.info.mainId && o.info.mainId && c.info.mainId === o.info.mainId) s -= 20;
-              if (family(c.info.mainId) && family(c.info.mainId) === family(o.info.mainId)) s -= 15;
-            });
-            if (list === soups) {
-              var g = mc.info.genre, sg = c.info.genre;
-              if (g === sg) s += 4; else if ((g === '和' && sg === '洋') || (g === '洋' && sg === '和')) s -= 4;
-              if (mc.recipe && mc.recipe.classicId === 'c_curry' && c.info.base === 'miso') s -= 6;
-            }
-            if (!b || s > b.s) b = { s: s, c: c };
-          }
-          return b;
-        };
-        if (sides.length) { var bs = pick(sides, []); if (bs) { menu.side = bs.c; menu.s += bs.s; bs.c.used.forEach(function (id) { usedSet[id] = 1; }); } }
-        if (soups.length) { var bp = pick(soups, [menu.side]); if (bp) { menu.soup = bp.c; menu.s += bp.s; } }
-        if (!bestMenu || menu.s > bestMenu.s) bestMenu = menu;
+        // 同じ主菜は2回出さない。ただし☆を入れるためなら、副菜・汁物を変えてもう一度使ってよい
+        var again = !fixedMode && !!usedKeys[mc.key];
+        if (again && !stars.length) return;
+        var base = fixedMode ? 0 : mc.s - (usedProt[family(mc.info.mainId) || mc.info.mainId] ? 15 : 0) - (usedVeg[vegMain(mc)] ? 10 : 0) - (usedSauce[sauceOf(mc)] ? 8 : 0) - (again ? 200 : 0);
+        var m = greedy(mc, base, fixedMode || again);
+        if (fixedMode && !m.side && !m.soup) return; // 主菜が決まっている日に、副菜も汁物もない案は出さない
+        menus.push(m);
       });
+      // 主菜が決まっている日は、主菜が1つなので組み合わせが1通りになりがち。
+      // 副菜（と汁物）を何通りか試しておき、前の案と同じになったら次に良い組み合わせを選べるようにする
+      if (fixedMode && mains.length) {
+        var fmc = mains[0], FU = toSet(fmc.used);
+        var rankTop = function (list, n, other, U) {
+          return list.slice(0, 300).map(function (c) { return { s: dishScore(c, fmc, other, U, list, true), c: c }; })
+            .sort(function (a, b) { return b.s - a.s; }).slice(0, n);
+        };
+        rankTop(sides, 12, [], FU).forEach(function (bs) {
+          var bp = soups.length ? pick(soups, fmc, [bs.c], addSet(FU, bs.c.used), true) : null;
+          var t = finish(fmc, 0, bs, bp); t.strict = true; menus.push(t);
+        });
+        if (soups.length) rankTop(soups, 6, [], FU).forEach(function (bp0) {
+          var bs = sides.length ? pick(sides, fmc, [bp0.c], addSet(FU, bp0.c.used), true) : null;
+          var bp = { s: dishScore(bp0.c, fmc, [bs && bs.c], bs ? addSet(FU, bs.c.used) : FU, soups, true), c: bp0.c };
+          var t = finish(fmc, 0, bs, bp); t.strict = true; menus.push(t);
+        });
+      }
+      var sigOf = function (m) { return [m.main, m.side, m.soup].map(function (c) { return c ? c.key : '-'; }).join('/'); };
+      // ☆が全部入った案（まだ出していないもの）が1つもないときだけ、入りきらなかった案を選び直す（計算を軽くするため）
+      if (stars.length && !menus.some(function (m) { return m.covered === stars.length && !seen[sigOf(m)]; })) {
+        var extra = [], done = {};
+        var mainCov = function (m) { return m.main.used.filter(function (id) { return starSet[id]; }).length; };
+        // ☆をたくさん使う主菜から選び直す（主菜が☆を持っていないと、副菜と汁物だけでは入りきらないことが多い）
+        menus.filter(function (m) { return m.covered < stars.length; }).sort(function (a, b) { return mainCov(b) - mainCov(a) || b.total - a.total; }).forEach(function (m) {
+          if (done[m.main.key] || Object.keys(done).length >= 10) return; // 選び直しは主菜ごとに1回、10品まで
+          done[m.main.key] = 1; repair(m, extra);
+        });
+        menus = menus.concat(extra);
+      }
+      var bestMenu = null;
+      menus.forEach(function (m) { if (!seen[sigOf(m)] && (!bestMenu || m.total > bestMenu.total)) bestMenu = m; }); // 前の案とまったく同じ献立は出さない
       if (!bestMenu) break;
+      seen[sigOf(bestMenu)] = 1;
       picked.push(bestMenu);
       [bestMenu.main, bestMenu.side, bestMenu.soup].forEach(function (c) { if (c) usedKeys[c.key] = 1; });
       usedProt[family(bestMenu.main.info.mainId) || bestMenu.main.info.mainId] = 1;
       [bestMenu.main, bestMenu.side, bestMenu.soup].forEach(function (c) { if (c) usedSauce[sauceOf(c)] = 1; });
       if (vegMain(bestMenu.main)) usedVeg[vegMain(bestMenu.main)] = 1;
     }
-    var inv = ctx.inventory || [];
+    // ☆が全部は入らない案も出す（☆がたくさん入る案から順に並ぶ）。入らなかった☆は、その案の下に出す
     var result = picked.map(function (mm) {
       var dishes = [mm.main, mm.side, mm.soup].filter(Boolean).map(function (c) { return materialize(c, ctx); });
       var used = uniq([].concat.apply([], dishes.map(function (d) { return d.uses; })));
       var buys = uniq([].concat.apply([], dishes.map(function (d) { return d.buys; })));
-      return { dishes: dishes, used: used, unused: inv.filter(function (id) { return used.indexOf(id) < 0; }), buys: buys, shortTotals: E.menuShort(dishes, ctx) };
+      return { dishes: dishes, used: used, unused: inv.filter(function (id) { return used.indexOf(id) < 0; }), buys: buys, shortTotals: E.menuShort(dishes, ctx),
+        missingStar: stars.filter(function (id) { return used.indexOf(id) < 0; }), overlap: E.overlapNotes(dishes, ctx) };
     });
-    var message = '';
-    if (!result.length) message = '条件に合う料理が見つかりませんでした。苦手な食材や調理時間の設定をゆるめるか、食材を1つ足してみてください';
-    else if (ctx.mode !== 'omakase' && inv.length && result[0].used.length === 0) message = '手持ちの食材だけで作れる料理が見つからなかったので、買い足しが少ない順に出しています';
-    else if (ctx.mode !== 'omakase' && inv.length && result[0].dishes[0].buys.length) message = '主菜は買い足しが必要です（手持ちに主菜になる食材が少ないため）';
-    return { menus: result, message: message };
+    // 入らなかった☆の食材ごとに、献立の形を変えると入るかのひとこと
+    var starHint = {};
+    var missAll = uniq([].concat.apply([], result.map(function (m) { return m.missingStar; })));
+    if (missAll.length) {
+      var lists = { main: fixedMode ? null : mains, side: sides.length ? sides : null, soup: soups.length ? soups : null };
+      var listOf = function (slot) { if (!lists[slot]) lists[slot] = candidates(slot, ctx, R); return lists[slot]; };
+      var canUse = function (slot, id) { return listOf(slot).some(function (c) { return c.used.indexOf(id) >= 0; }); };
+      missAll.forEach(function (id) {
+        if (style === 'fixed_side' && canUse('soup', id)) starHint[id] = '「副菜＋汁物」にすると入ることがあります。';
+        else if (fixedMode && !canUse('side', id) && !canUse('soup', id) && canUse('main', id)) starHint[id] = '主菜に使う食材なので、副菜・汁物には入りません。';
+        else if (!fixedMode && ((style === 'main' || style === 'main_soup') && canUse('side', id) || (style === 'main' || style === 'main_side') && canUse('soup', id))) starHint[id] = '献立の形を「主菜＋副菜＋汁物」にすると入ることがあります。';
+      });
+    }
+    var message = '', notes = [];
+    if (!result.length) message = (fixedMode ? '決まっている主菜に合う副菜が見つかりませんでした。' : '条件に合う料理が見つかりませんでした。') + '苦手な食材や調理時間の設定をゆるめるか、食材を1つ足してみてください';
+    else if (ctx.mode !== 'omakase' && inv.length && result[0].used.length === 0) notes.push('手持ちの食材だけで作れる料理が見つからなかったので、買い足しが少ない順に出しています');
+    else if (!fixedMode && ctx.mode !== 'omakase' && inv.length && result[0].dishes[0].buys.length) notes.push('主菜は買い足しが必要です（手持ちに主菜になる食材が少ないため）');
+    if (result.length && result.length < 3) notes.push((fixedMode ? '決まっている主菜に合う組み合わせ' : '条件に合う組み合わせ') + 'が少ないため、' + result.length + '案だけ出しています');
+    if (result.some(function (m) { return m.missingStar.length; }) && result.some(function (m) { return !m.missingStar.length; })) notes.push('☆の食材を入れられる組み合わせが少ないため、☆が入っていない案もあります（その案の下にお知らせしています）');
+    if (notes.length) message = notes.join('。');
+    return { menus: result, message: message, starHint: starHint };
+  };
+
+  // 主菜が決まっている献立で、副菜・汁物が主菜と味付けや主役の食材がかぶっているときのひとこと（☆を入れるためなどで避けきれなかったとき）
+  E.overlapNotes = function (dishes, ctx) {
+    ctx = ctx || {};
+    var f = (dishes || []).filter(function (d) { return d && d.fixed; })[0];
+    if (!f) return [];
+    var inv = ctx.inventory || [];
+    var stars = toSet(ctx.mode === 'omakase' ? [] : (ctx.starred || []).filter(function (id) { return inv.indexOf(id) >= 0; }));
+    var slotName = { side: '副菜', soup: '汁物' };
+    return dishes.filter(function (d) { return d && !d.fixed; }).map(function (d) {
+      var what = [];
+      if (f.base && f.base !== 'other' && d.base === f.base) what.push('味付け（' + E.baseLabel(f.base) + '）');
+      if (family(f.mainId) && family(f.mainId) === family(d.mainId)) what.push('主役（' + E.mainLabel(f.mainId) + '）');
+      if (!what.length) return null;
+      var st = (d.uses || []).filter(function (id) { return stars[id]; }).map(short);
+      return (slotName[d.slot] || '') + 'の「' + d.name + '」は、' + (st.length ? '☆の' + st.join('・') + 'を入れるため、' : 'ほかに合うものが見つからず、') + '主菜と' + what.join('と') + 'がかぶっています';
+    }).filter(Boolean);
   };
 
   // 献立全体で使う量が手持ちを超える食材（1品ずつでは足りていても）
@@ -1476,7 +1606,25 @@
   E.alternatives = function (ctx, slot, excludeKeys, limit) {
     var R = rng(ctx.seed != null ? ctx.seed : Date.now());
     var list = candidates(slot, ctx, R).filter(function (c) { return (excludeKeys || []).indexOf(c.key) < 0; });
-    return list.slice(0, limit || 5).map(function (c) { return materialize(c, ctx); });
+    // 主菜が決まっている日は、主菜と味付け・肉魚の種類がかぶらないものを先に出す
+    var fd = /^fixed/.test(ctx.style || '') && slot !== 'main' ? E.fixedDish(ctx.fixedMain, ctx) : null;
+    if (fd) {
+      list = list.map(function (c) {
+        var s = c.s;
+        if (c.info.base && c.info.base === fd.base) s -= 300;
+        if (family(c.info.mainId) && family(c.info.mainId) === family(fd.mainId)) s -= 300;
+        return { c: c, s: s };
+      }).sort(function (a, b) { return b.s - a.s; }).map(function (x) { return x.c; });
+    }
+    // 名前が同じ案（ねぎを散らすかどうかだけ違う、など）は1つにまとめ、同じ味付けは2つまでにする（みそ汁ばかり、にしない）
+    var out = [], names = {}, perSauce = {};
+    for (var i = 0; i < list.length && out.length < (limit || 5); i++) {
+      var sk = list[i].kind === 'combo' ? list[i].spec.sauce : list[i].key;
+      if ((perSauce[sk] || 0) >= 2) continue;
+      var r = materialize(list[i], ctx); if (!r || names[r.name]) continue;
+      names[r.name] = 1; perSauce[sk] = (perSauce[sk] || 0) + 1; out.push(r);
+    }
+    return out;
   };
 
   // 1品をキーから作り直す（お気に入り・履歴から開くとき）
@@ -1512,10 +1660,10 @@
     ['spicy', /麻婆|マーボー|まーぼー|ピリ辛|キムチ|担々|坦々|チゲ|エビチリ|えびチリ|豆板醤|ヤンニョム/],
     ['curry', /カレー|かれー|タンドリー/],
     ['cream', /クリーム|シチュー|グラタン|カルボナーラ|ドリア/],
-    ['tomato', /ケチャップ|ハンバーグ|オムライス|ナポリタン|ミートソース|トマト煮|ポークチャップ|チキンライス|ピザ|トマト/],
+    ['tomato', /ケチャップ|ハンバーグ|オムライス|ハヤシ|ナポリタン|ミートソース|トマト煮|ポークチャップ|チキンライス|ピザ|トマト/],
     ['salt', /塩焼|塩だれ|ねぎ塩|塩味|塩こしょう|塩麹|[（(]塩[)）]/],
     ['miso', /みそ|味噌|ちゃんちゃん|回鍋肉|ホイコーロー|豚汁|田楽/],
-    ['shoyu_sweet', /照り焼|照焼|生姜焼|しょうが焼|甘辛|煮付|すき焼|肉じゃが|親子丼|牛丼|他人丼|きんぴら|角煮|筑前煮|蒲焼|かば焼|佃煮|そぼろ|照り|焼き鳥|焼鳥|うな丼|うな重/],
+    ['shoyu_sweet', /照り焼|照焼|生姜焼|しょうが焼|甘辛|煮付|すき焼|肉じゃが|ぶり大根|肉豆腐|煮物|親子丼|牛丼|他人丼|きんぴら|角煮|筑前煮|蒲焼|かば焼|佃煮|そぼろ|照り|焼き鳥|焼鳥|うな丼|うな重/],
     ['chinese', /八宝菜|中華|オイスター|チンジャオ|青椒肉絲|あんかけ|餃子|ぎょうざ|ギョウザ|焼売|シュウマイ|春巻|炒飯|チャーハン|ラーメン|鶏ガラ|中華丼/],
     ['butter', /バター|ムニエル|ソテー/],
     ['western', /コンソメ|ポトフ|スープ煮|ロールキャベツ|ポタージュ|洋風/],
@@ -1536,18 +1684,67 @@
     ['pork_koma', /豚|ぶた|ポーク|とんかつ|トンカツ|カツ(?!オ)|生姜焼|しょうが焼|角煮|回鍋肉|酢豚/],
     ['egg', /卵|たまご|玉子|オムライス|オムレツ|親子/]
   ];
+  // 定番の料理名の短い呼び方（料理名がこれと同じときだけ、その定番として扱う）
+  var CLASSIC_AL = {
+    c_curry: ['カレー', 'ポークカレー'], c_karaage: ['唐揚げ', 'からあげ', 'から揚げ', '唐揚'], c_shogayaki: ['生姜焼き', 'しょうが焼き', '豚の生姜焼き', '豚肉の生姜焼き', '豚肉のしょうが焼き'],
+    c_mabo: ['麻婆豆腐', 'マーボー豆腐', 'マーボ豆腐'], c_hoikoro: ['ホイコーロー'], c_chinjao: ['青椒肉絲', 'チンジャオ'], c_tonjiru: ['とん汁'], c_kinpira: ['きんぴら'], c_potesara: ['ポテサラ']
+  };
   // 料理名から、味付け・主役・同じ定番レシピを推し量る
   E.guessDish = function (name) {
     var t = String(name || '');
+    // 厚揚げ・油揚げの「揚げ」を揚げ物と間違えないように、味付けを探すときだけ消しておく
+    var tb = t.replace(/厚揚げ|油揚げ|あつあげ|あぶらあげ/g, '豆腐');
     var n = norm(t);
     var hit = null;
     CLASSICS.forEach(function (C) { var cn = norm(C.name.replace(/（.*?）/g, '')); if (!hit && cn && cn.length >= 3 && n.indexOf(cn) >= 0) hit = C; });
+    if (!hit) Object.keys(CLASSIC_AL).forEach(function (id) { if (!hit && CLASSIC[id] && CLASSIC_AL[id].some(function (a) { return norm(a) === n; })) hit = CLASSIC[id]; });
     if (hit) return { base: hit.base, mainId: hit.ing[0].id, classicKey: 'classic|' + hit.id, genre: hit.genre, amakara: !!hit.amakara, slot: hit.slot, guessed: true };
     var base = 'other', mainId = '';
-    for (var i = 0; i < BASE_WORDS.length; i++) if (BASE_WORDS[i][1].test(t)) { base = BASE_WORDS[i][0]; break; }
+    for (var i = 0; i < BASE_WORDS.length; i++) if (BASE_WORDS[i][1].test(tb)) { base = BASE_WORDS[i][0]; break; }
     for (var j = 0; j < MAIN_WORDS.length; j++) if (MAIN_WORDS[j][1].test(t)) { mainId = MAIN_WORDS[j][0]; break; }
     var genre = { chinese: '中', spicy: '中', western: '洋', cream: '洋', tomato: '洋', curry: '洋', butter: '洋' }[base] || '和';
     return { base: base, mainId: mainId, classicKey: null, genre: genre, amakara: base === 'shoyu_sweet', slot: 'main', guessed: base !== 'other' || !!mainId };
+  };
+
+  // 料理名に出てくる食材（長い名前から順に探し、見つけた部分は消して二重に数えない）
+  function dishIds(name) {
+    var n = norm(name).replace(/たらこ|鱈子|めんたいこ|明太/g, function (m) { return Array(m.length + 1).join('\u0001'); });
+    var found = [];
+    for (var i = 0; i < ALIAS.length; i++) {
+      var a = ALIAS[i].a, id = ALIAS[i].id;
+      if (!a || a === '絹' || a === '米' || (a.length < 2 && !/^[一-鿿]$/.test(a))) continue;
+      var k = n.indexOf(a);
+      while (k >= 0) {
+        if (found.indexOf(id) < 0) found.push(id);
+        n = n.slice(0, k) + Array(a.length + 1).join('\u0001') + n.slice(k + a.length);
+        k = n.indexOf(a);
+      }
+    }
+    return found.filter(function (id) { return ING[id] && ING[id].role !== 'none'; });
+  }
+  E.dishIds = dishIds;
+
+  // 主菜は決まってる日の「決まっている主菜」。fm = {name, base, mainId}（base・mainId がなければ名前から判断）
+  // 作り方や分量はわからないので、材料・調味料・手順は持たない（「作った！」でも冷蔵庫から引かない）
+  E.fixedDish = function (fm, ctx) {
+    fm = fm || {}; ctx = ctx || {};
+    var name = String(fm.name || '').trim(); if (!name) return null;
+    var g = E.guessDish(name);
+    var base = fm.base != null && fm.base !== '' ? fm.base : g.base;
+    var mainId = fm.mainId != null ? fm.mainId : g.mainId;
+    var C = g.classicKey ? CLASSIC[g.classicKey.split('|')[1]] : null;
+    // 主菜に入る食材：料理名に出てくる食材＋定番に当たったらその材料（ご飯と付け合わせは除く）
+    var ids = dishIds(name);
+    if (C) C.ing.forEach(function (i) { if (i.id && ING[i.id] && !i.staple && !/付け合わせ/.test(i.note || '') && ids.indexOf(i.id) < 0) ids.push(i.id); });
+    var inv = toSet(ctx.inventory);
+    var genre = base === g.base ? g.genre : ({ chinese: '中', spicy: '中', western: '洋', cream: '洋', tomato: '洋', curry: '洋', butter: '洋' }[base] || '和');
+    return {
+      key: 'fixed|' + norm(name).replace(/\|/g, ''), kind: 'fixed', fixed: true, slot: 'main', name: name,
+      base: base, mainId: mainId || '', genre: genre, amakara: base === g.base ? !!g.amakara : base === 'shoyu_sweet',
+      classicKey: C ? 'classic|' + C.id : null, fixedClassic: C ? C.id : null,
+      ids: ids, uses: ids.filter(function (id) { return inv[id]; }), buys: [], ingredients: [], seasonings: [], steps: [], minutes: 0,
+      plate: { dish: 'plate', items: ids.filter(function (id) { return ING[id].look && ING[id].role !== 'item'; }).slice(0, 4), glaze: '#d9b88a', genre: genre }
+    };
   };
 
   // ---------- ChatGPTに貼る文 ----------
@@ -1559,7 +1756,8 @@
     if (p.kid) who.push('子ども' + p.kid + '人（小学生くらい）');
     if (p.toddler) who.push('小さい子' + p.toddler + '人（幼児）');
     var inv = (ctx.inventory || []).map(function (id) { return (ctx.starred || []).indexOf(id) >= 0 ? '★' + ING[id].name : ING[id].name; }).concat(ctx.unknown || []);
-    var styleText = { full: '主菜・副菜・汁物', main_side: '主菜・副菜', main_soup: '主菜・汁物', main: '主菜1品' }[ctx.style || 'full'];
+    var styleText = { full: '主菜・副菜・汁物', main_side: '主菜・副菜', main_soup: '主菜・汁物', main: '主菜1品', fixed_side: '副菜（主菜は決まっています）', fixed_side_soup: '副菜・汁物（主菜は決まっています）' }[ctx.style || 'full'];
+    var fixedName = /^fixed/.test(ctx.style || '') && ctx.fixedMain ? String(ctx.fixedMain.name || '').trim() : '';
     var tastes = Object.keys(pr.tastes || {}).filter(function (k) { return pr.tastes[k] && TASTE_TEXT[k]; }).map(function (k) { return TASTE_TEXT[k]; });
     var avoid = (pr.avoid || []).map(function (id) { return ING[id] ? ING[id].name : id; }).concat(pr.avoidWords || []);
     var kidAvoid = (pr.kidAvoid || []).map(function (id) { return ING[id] ? ING[id].name : id; });
@@ -1570,12 +1768,13 @@
     L.push('あなたは家庭料理にくわしい料理研究家です。次の条件で、今夜の夕食の献立を考えてください。');
     L.push('');
     L.push('【人数】' + who.join('・'));
-    L.push('【冷蔵庫にある食材】' + (inv.length ? inv.join('、') + (inv.some(function (x) { return x.charAt(0) === '★'; }) ? '（★はできれば使い切りたい）' : '') : '指定なし（おまかせ）'));
+    L.push('【冷蔵庫にある食材】' + (inv.length ? inv.join('、') + (inv.some(function (x) { return x.charAt(0) === '★'; }) ? '（★は必ず使ってください）' : '') : '指定なし（おまかせ）'));
     if (pantry.length) L.push('【家にある調味料】' + pantry.join('、'));
     if (avoid.length || kidAvoid.length) L.push('【使わない食材】' + avoid.join('、') + (kidAvoid.length ? (avoid.length ? '／' : '') + '子どもが食べない：' + kidAvoid.join('、') : ''));
     if (tastes.length) L.push('【味の好み】' + tastes.join('／'));
     if (recent.length) L.push('【最近作った料理（似たものは避けてください）】' + uniq(recent).join('、'));
     if (ctx.maxMin) L.push('【調理時間】' + ctx.maxMin + '分以内');
+    if (fixedName) L.push('【主菜】「' + fixedName + '」に決まっています。' + (ctx.style === 'fixed_side_soup' ? '副菜と汁物' : '副菜') + 'は、主菜と味付けや肉・魚の種類がかぶらないものにしてください。主菜の作り方は書かなくて大丈夫です');
     L.push('【献立の形】' + styleText);
     L.push('');
     L.push('【お願い】');

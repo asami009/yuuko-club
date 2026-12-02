@@ -52,6 +52,8 @@
         pantry: pantry, saltLevel: 'normal'
       },
       mode: 'fridge', style: 'full', maxMin: null,
+      // 主菜は決まってる日の主菜（味付け・主役は名前から判断。直したときだけ base・mainId を使う）
+      fixedMain: { name: '', base: '', mainId: '', baseTouched: false, mainTouched: false, withSoup: false },
       fridge: { items: [], starred: [], unknown: [], amounts: {} },
       history: [], favorites: [], userRecipes: [], last: null
     };
@@ -81,8 +83,20 @@
       people: S.people, prefs: S.prefs, inventory: S.fridge.items, starred: S.fridge.starred, unknown: S.fridge.unknown,
       mode: S.mode, style: S.style, maxMin: S.maxMin, history: S.history, userRecipes: S.userRecipes, today: todayStr(), seed: Math.floor(Math.random() * 1e6)
     };
+    if (S.style === 'fixed') { c.style = S.fixedMain.withSoup ? 'fixed_side_soup' : 'fixed_side'; c.fixedMain = fixedCtx(); }
     Object.keys(extra || {}).forEach(function (k) { c[k] = extra[k]; });
     return c;
+  }
+  // 決まっている主菜：名前と、味付け・主役（直していなければ名前から判断したもの）
+  function fixedCtx() {
+    var f = S.fixedMain || {}; var name = String(f.name || '').trim(); var g = E.guessDish(name);
+    return { name: name, base: f.baseTouched ? f.base : g.base, mainId: f.mainTouched ? f.mainId : g.mainId };
+  }
+  function needFixedName() {
+    if (S.style !== 'fixed' || fixedCtx().name) return false;
+    toast('決まっている主菜の名前を入れてください', 3000);
+    var fi = $('#fixIn'); if (fi) { fi.scrollIntoView({ behavior: 'smooth', block: 'center' }); fi.focus(); }
+    return true;
   }
   function amountOf(id) { var a = S.fridge.amounts || {}; return a[id] != null ? a[id] : E.defaultAmount(id); }
   function lookOf(id) { var it = E.ing(id); return it ? it.look : null; }
@@ -133,8 +147,8 @@
     if (S.mode === 'fridge') h += renderFridge();
     else h += '<div class="card"><p class="small" style="margin:0">食材を決めずに、献立を3案出します。人数・好み・最近作った料理に合わせて選びます。</p></div>';
     h += '<div class="card"><h2>献立の形</h2><div class="chips">' +
-      [['full', '主菜＋副菜＋汁物'], ['main_side', '主菜＋副菜'], ['main_soup', '主菜＋汁物'], ['main', '主菜だけ']].map(function (o) { return '<button class="pick ' + (S.style === o[0] ? 'on' : '') + '" data-act="style" data-v="' + o[0] + '">' + o[1] + '</button>'; }).join('') +
-      '</div><h3>調理時間（1品あたり）</h3><div class="chips">' +
+      [['full', '主菜＋副菜＋汁物'], ['main_side', '主菜＋副菜'], ['main_soup', '主菜＋汁物'], ['main', '主菜だけ'], ['fixed', '主菜は決まってる']].map(function (o) { return '<button class="pick ' + (S.style === o[0] ? 'on' : '') + '" data-act="style" data-v="' + o[0] + '">' + o[1] + '</button>'; }).join('') +
+      '</div>' + (S.style === 'fixed' ? renderFixed() : '') + '<h3>調理時間（1品あたり）</h3><div class="chips">' +
       [[null, 'こだわらない'], [20, '20分以内'], [30, '30分以内'], [45, '45分以内']].map(function (o) { return '<button class="pick ' + (S.maxMin === o[0] ? 'on' : '') + '" data-act="maxMin" data-v="' + (o[0] || '') + '">' + o[1] + '</button>'; }).join('') + '</div></div>';
     h += '<div class="card"><h2 style="margin-bottom:4px">アプリ以外で作った日は？</h2><p class="muted" style="margin:0 0 8px">料理名を入れておくと、同じ味付けが続かないようにします（外食やお惣菜もOK）</p>' +
       '<div class="row"><input class="input grow" id="manIn" placeholder="例：鮭の塩焼き" autocomplete="off" enterkeyhint="done" value="' + esc(V.manDraft || '') + '"><button class="btn" data-act="manAdd">記録</button></div>' +
@@ -145,6 +159,35 @@
     h += '</main>';
     return h;
   }
+  // 主菜は決まってる：主菜の名前・味付けと主役・副菜だけか汁物もか
+  function renderFixed() {
+    var f = S.fixedMain;
+    var h = '<div class="fixbox"><label class="field" for="fixIn" style="margin-top:0">決まっている主菜</label><input class="input" id="fixIn" placeholder="例：鮭の塩焼き、カレー" autocomplete="off" enterkeyhint="done" value="' + esc(f.name || '') + '">';
+    h += '<div id="fixGuess">' + fixGuessHtml() + '</div>';
+    h += '<label class="field">主菜に合わせて出すもの</label><div class="chips">' + [['', '副菜だけ'], ['1', '副菜＋汁物']].map(function (o) { return '<button class="pick ' + ((f.withSoup ? '1' : '') === o[0] ? 'on' : '') + '" data-act="fixSoup" data-v="' + o[0] + '">' + o[1] + '</button>'; }).join('') + '</div></div>';
+    return h;
+  }
+  function fixGuessHtml() {
+    var f = S.fixedMain, fc = fixedCtx();
+    if (!fc.name) return '<p class="muted" style="margin:6px 0 0">主菜の名前を入れると、味付けと肉・魚の種類がかぶらない副菜を出します。</p>';
+    var fd = E.fixedDish(fc, { inventory: S.fridge.items });
+    var baseText = fc.base && (fc.base !== 'other' || f.baseTouched) ? E.baseLabel(fc.base) : 'わからない';
+    var mainText = fc.mainId || f.mainTouched ? E.mainLabel(fc.mainId) : 'わからない';
+    var h = '<div class="fixguess"><div>味付け：<b>' + esc(baseText) + '</b>　主役：<b>' + esc(mainText) + '</b> <button class="btn small ghost" data-act="fixEdit">' + (V.fixEdit ? '閉じる' : '直す') + '</button></div>';
+    if (fd && fd.ids.length) {
+      // ☆を付けた食材が主菜に入るときは★を付ける（その☆は主菜で使ったことにするので）
+      var starOn = function (id) { return S.mode === 'fridge' && S.fridge.starred.indexOf(id) >= 0 && S.fridge.items.indexOf(id) >= 0; };
+      var anyStar = fd.ids.some(starOn);
+      h += '<div class="muted">主菜に入る食材：' + esc(fd.ids.map(function (id) { return (starOn(id) ? '★' : '') + short(E.ing(id).name); }).join('・')) + (anyStar ? '（★は主菜で使うものとして考えます）' : '') + '</div>';
+    }
+    if (baseText === 'わからない' && mainText === 'わからない') h += '<div class="muted">名前から判断できませんでした。「直す」で選ぶと、かぶらない副菜を選びやすくなります</div>';
+    if (V.fixEdit) {
+      h += '<label class="field">味付け</label><div class="chips">' + E.baseList().map(function (b) { return '<button class="pick ' + (fc.base === b[0] && baseText !== 'わからない' ? 'on' : '') + '" data-act="fixBase" data-v="' + b[0] + '">' + esc(b[1]) + '</button>'; }).join('') + '</div>';
+      h += '<label class="field">主役</label><div class="chips">' + E.mainList().map(function (b) { var on = fc.mainId ? E.mainChip(fc.mainId) === b[0] : (f.mainTouched && b[0] === ''); return '<button class="pick ' + (on ? 'on' : '') + '" data-act="fixMain" data-v="' + b[0] + '">' + esc(b[1]) + '</button>'; }).join('') + '</div>';
+    }
+    return h + '</div>';
+  }
+  function updateFixGuess() { var b = $('#fixGuess'); if (b) b.innerHTML = fixGuessHtml(); }
   function renderFridge() {
     var f = S.fridge;
     var h = '<div class="card"><h2>冷蔵庫にあるもの</h2>';
@@ -152,11 +195,11 @@
     if (f.items.length || f.unknown.length) {
       h += '<div class="chips" style="margin-top:12px">' + f.items.map(function (id) {
         var it = E.ing(id); var st = f.starred.indexOf(id) >= 0;
-        return '<span class="chip ' + (st ? 'star' : '') + '">' + esc(short(it.name)) + '<button class="amt" data-act="amt" data-id="' + id + '" aria-label="残りの量を直す">' + esc(E.amountText(id, amountOf(id))) + '</button><button class="' + (st ? 'on' : '') + '" data-act="star" data-id="' + id + '" aria-label="使い切りたい">' + (st ? '★' : '☆') + '</button><button data-act="rmIng" data-id="' + id + '" aria-label="外す">×</button></span>';
+        return '<span class="chip ' + (st ? 'star' : '') + '">' + esc(short(it.name)) + '<button class="amt" data-act="amt" data-id="' + id + '" aria-label="残りの量を直す">' + esc(E.amountText(id, amountOf(id))) + '</button><button class="' + (st ? 'on' : '') + '" data-act="star" data-id="' + id + '" aria-label="必ず使う">' + (st ? '★' : '☆') + '</button><button data-act="rmIng" data-id="' + id + '" aria-label="外す">×</button></span>';
       }).join('') + f.unknown.map(function (w, i) {
         return '<span class="chip unknown">' + esc(w) + '<button data-act="rmUnknown" data-i="' + i + '" aria-label="外す">×</button></span>';
       }).join('') + '</div>';
-      h += '<p class="muted" style="margin:8px 0 0">量は「キャベツ 半分」「豚こま 300g」のように書けます（書かないと1パック分とみなします）。量を押すと直せます。「作った！」を押すと、使った分を自動で引きます。☆は「使い切りたい」で、優先して使います。</p>';
+      h += '<p class="muted" style="margin:8px 0 0">量は「キャベツ 半分」「豚こま 300g」のように書けます（書かないと1パック分とみなします）。量を押すと直せます。「作った！」を押すと、使った分を自動で引きます。☆を付けた食材は、3案ぜんぶに必ず使います（入れられないときは、その案の下にお知らせします）。</p>';
       if (f.unknown.length) h += '<p class="muted" style="margin:4px 0 0">点線の食材は辞書にないため、組み合わせには使えません（ChatGPTに貼る文には入ります）。</p>';
       h += '<div class="row end" style="margin-top:6px"><button class="btn small ghost" data-act="clearFridge">ぜんぶ外す</button></div>';
     } else {
@@ -183,8 +226,19 @@
     if (R.message) h += '<div class="note">' + esc(R.message) + '</div>';
     R.menus.forEach(function (m, mi) {
       var longest = Math.max.apply(null, m.dishes.map(function (d) { return d.minutes || 0; }));
-      h += '<div class="card menu"><div class="head"><b>案' + (mi + 1) + '</b><span class="muted">いちばん長い料理で約' + longest + '分</span></div>';
+      var hasFixed = m.dishes.some(function (d) { return d.fixed; });
+      var timeText = hasFixed ? (m.dishes.length > 2 ? '副菜・汁物は長いほうで約' : '副菜は約') + longest + '分' : 'いちばん長い料理で約' + longest + '分';
+      h += '<div class="card menu"><div class="head"><b>案' + (mi + 1) + '</b><span class="muted">' + timeText + '</span></div>';
       m.dishes.forEach(function (d, di) {
+        if (d.fixed) {
+          // 決まっている主菜：作り方はわからないので「別の案」はなし。定番に当たったら、そのレシピを開ける
+          var meta = [];
+          if (d.base && d.base !== 'other') meta.push('味付け：' + E.baseLabel(d.base));
+          if (d.mainId) meta.push('主役：' + E.mainLabel(d.mainId));
+          var open = d.classicKey ? ' data-act="openKey" data-key="' + esc(d.classicKey) + '"' : '';
+          h += '<div class="dish"><div class="thumb"' + open + '>' + plate(d) + '</div><div><div class="slot">主菜（決まっている）</div>' + (d.classicKey ? '<button class="name"' + open + '>' + esc(d.name) + '</button>' : '<div class="name">' + esc(d.name) + '</div>') + '<div class="meta">' + esc(meta.join('・')) + (d.classicKey ? ' <span class="tag">定番の作り方あり</span>' : '') + '</div></div></div>';
+          return;
+        }
         h += '<div class="dish"><div class="thumb" data-act="open" data-m="' + mi + '" data-d="' + di + '">' + plate(d) + '</div><div><div class="slot">' + SLOT[d.slot] + '</div><button class="name" data-act="open" data-m="' + mi + '" data-d="' + di + '">' + esc(d.name) + '</button><div class="meta">約' + d.minutes + '分 ' + labelTags(d) + (d.buys && d.buys.length ? '<span class="tag buy">買い足しあり</span>' : '') + (d.ingredients.some(function (i) { return i.short; }) ? '<span class="tag buy">量が少し足りない</span>' : '') + '</div>';
         h += '<div class="acts"><button class="btn small ghost" data-act="alt" data-m="' + mi + '" data-d="' + di + '">別の案にする</button></div>';
         var ak = mi + ':' + di;
@@ -195,6 +249,21 @@
       });
       var names = function (ids) { return ids.map(function (id) { return short(E.ing(id).name); }).join('・'); };
       h += '<div class="summary">';
+      if (m.missingStar && m.missingStar.length) {
+        var kidsNow = (S.people.kid || 0) + (S.people.toddler || 0) > 0;
+        // ひとこと（engine.js が、献立を出したときの形と、その食材を入れられる場所から決める）が同じ食材は、1行にまとめる
+        var groups = [], byHint = {};
+        m.missingStar.forEach(function (id) {
+          var nm = short(E.ing(id).name), hint = '';
+          if (S.prefs.avoid.indexOf(id) >= 0) nm += '（苦手な食材に入っています）';
+          else if (kidsNow && S.prefs.kidAvoid.indexOf(id) >= 0) nm += '（子どもが食べない食材に入っています）';
+          else hint = (R.starHint || {})[id] || '';
+          if (!byHint.hasOwnProperty(hint)) { byHint[hint] = { hint: hint, words: [] }; groups.push(byHint[hint]); }
+          byHint[hint].words.push(nm);
+        });
+        groups.forEach(function (g) { h += '<div style="color:var(--warn)"><b>☆の食材：</b>' + esc(g.words.join('・')) + 'は、この案には入れられませんでした。' + esc(g.hint) + '</div>'; });
+      }
+      (m.overlap || []).forEach(function (t) { h += '<div style="color:var(--warn)">' + esc(t) + '</div>'; });
       if (S.mode === 'fridge' && S.fridge.items.length) {
         h += '<div><b>使う食材：</b>' + (m.used.length ? esc(names(m.used)) : 'なし') + '</div>';
         h += '<div><b>残る食材：</b>' + (m.unused.length ? esc(names(m.unused)) : 'なし（全部使えます）') + '</div>';
@@ -217,21 +286,26 @@
     m.dishes.forEach(function (d) { (d.uses || []).forEach(function (id) { if (used.indexOf(id) < 0) used.push(id); }); (d.buys || []).forEach(function (b) { if (buys.indexOf(b) < 0) buys.push(b); }); });
     m.used = used; m.unused = inv.filter(function (id) { return used.indexOf(id) < 0; }); m.buys = buys;
     m.shortTotals = E.menuShort(m.dishes, ctx());
+    var star = S.mode === 'fridge' ? S.fridge.starred.filter(function (id) { return inv.indexOf(id) >= 0; }) : [];
+    m.missingStar = star.filter(function (id) { return used.indexOf(id) < 0; });
+    m.overlap = E.overlapNotes(m.dishes, ctx());
   }
   function saveLast() {
     if (!V.results) { S.last = null; save(); return; }
-    S.last = { date: todayStr(), message: V.results.message, menus: V.results.menus.map(function (m) { return m.dishes.map(function (d) { return d.key; }); }) };
+    var fx = null; V.results.menus.forEach(function (m) { m.dishes.forEach(function (d) { if (d.fixed && !fx) fx = { name: d.name, base: d.base, mainId: d.mainId }; }); });
+    S.last = { date: todayStr(), message: V.results.message, menus: V.results.menus.map(function (m) { return m.dishes.map(function (d) { return d.key; }); }), fixed: fx, starHint: V.results.starHint || {} };
     save();
   }
   function restoreLast() {
     if (!S.last || !S.last.menus) return;
     var c = ctx();
     var menus = S.last.menus.map(function (keys) {
-      var m = { dishes: keys.map(function (k) { return E.build(k, c); }).filter(Boolean) }; recompute(m); return m;
+      var m = { dishes: keys.map(function (k) { return /^fixed\|/.test(k) ? (S.last.fixed ? E.fixedDish(S.last.fixed, c) : null) : E.build(k, c); }).filter(Boolean) }; recompute(m); return m;
     }).filter(function (m) { return m.dishes.length; });
-    if (menus.length) V.results = { menus: menus, message: S.last.message || '' };
+    if (menus.length) V.results = { menus: menus, message: S.last.message || '', starHint: S.last.starHint || {} };
   }
   function doSuggest() {
+    if (needFixedName()) return;
     var c = ctx();
     var res = E.suggest(c);
     V.results = res; V.alts = {};
@@ -268,7 +342,7 @@
     return added;
   }
   // 「作った！」で、使った分を冷蔵庫から引く
-  function consume(recipes) {
+  function consume(recipes, extraNote) {
     var before = JSON.parse(JSON.stringify(S.fridge));
     S.fridge.amounts = S.fridge.amounts || {};
     var gone = [], left = [];
@@ -285,11 +359,12 @@
         } else { S.fridge.amounts[i.id] = rest; if (left.indexOf(i.id) < 0) left.push(i.id); }
       });
     });
-    if (!gone.length && !left.length) return;
+    if (!gone.length && !left.length) return false;
     save();
-    var msg = '冷蔵庫を更新しました。' + (gone.length ? gone.map(function (id) { return short(E.ing(id).name); }).join('・') + 'は使い切り。' : '') + (left.length ? left.filter(function (id) { return gone.indexOf(id) < 0; }).map(function (id) { return short(E.ing(id).name) + '残り約' + E.amountText(id, amountOf(id)); }).join('・') : '');
+    var msg = '冷蔵庫を更新しました。' + (gone.length ? gone.map(function (id) { return short(E.ing(id).name); }).join('・') + 'は使い切り。' : '') + (left.length ? left.filter(function (id) { return gone.indexOf(id) < 0; }).map(function (id) { return short(E.ing(id).name) + '残り約' + E.amountText(id, amountOf(id)); }).join('・') : '') + (extraNote ? '　' + extraNote : '');
     actionToast(msg, '元に戻す', function () { S.fridge = before; save(); render(); toast('冷蔵庫を元に戻しました'); });
     if (V.tab === 'home' && !V.detail) render();
+    return true;
   }
   function actionToast(msg, label, fn) {
     var old = document.getElementById('atoast'); if (old) old.remove();
@@ -367,6 +442,16 @@
   function addHistory(r) {
     var today = todayStr();
     var exist = -1; V.lastAddNew = false;
+    if (r.fixed) {
+      S.history.forEach(function (x, i) { if (x.date === today && (x.manual ? x.name === r.name : !!r.classicKey && x.key === r.classicKey)) exist = i; });
+      if (exist < 0) {
+        S.history.push({ key: r.classicKey || ('manual|' + uid()), name: r.name, slot: 'main', date: today, rating: null, mainId: r.mainId, base: r.base, amakara: !!r.amakara, genre: r.genre, manual: true });
+        if (S.history.length > 400) S.history = S.history.slice(-400);
+        exist = S.history.length - 1; V.lastAddNew = true;
+      }
+      save();
+      return exist;
+    }
     S.history.forEach(function (x, i) { if (x.key === r.key && x.date === today && !x.manual) exist = i; });
     if (exist < 0) {
       S.history.push({ key: r.key, name: r.name, slot: r.slot, date: today, rating: null, mainId: r.mainId, base: r.base, amakara: !!r.amakara, genre: r.genre });
@@ -749,6 +834,10 @@
       }
       case 'mode': S.mode = A.v; save(); V.results = null; render(); break;
       case 'style': S.style = A.v; save(); render(); break;
+      case 'fixEdit': V.fixEdit = !V.fixEdit; updateFixGuess(); break;
+      case 'fixBase': S.fixedMain.base = A.v; S.fixedMain.baseTouched = true; save(); updateFixGuess(); break;
+      case 'fixMain': S.fixedMain.mainId = A.v; S.fixedMain.mainTouched = true; save(); updateFixGuess(); break;
+      case 'fixSoup': { S.fixedMain.withSoup = !!A.v; save(); var y4 = window.scrollY; render(); window.scrollTo(0, y4); break; }
       case 'maxMin': S.maxMin = A.v ? parseInt(A.v, 10) : null; save(); render(); break;
       case 'addIng': { var inp = $('#ingIn'); if (inp && inp.value.trim()) { addIngredients(inp.value); V.ingDraft = ''; render(); var i2 = $('#ingIn'); if (i2) i2.focus(); } break; }
       case 'sugg': {
@@ -772,14 +861,25 @@
       case 'alt': {
         var mm = V.results.menus[+A.m]; var dd = mm.dishes[+A.d];
         var exclude = []; V.results.menus.forEach(function (x) { x.dishes.forEach(function (z) { exclude.push(z.key); }); });
-        V.alts[A.m + ':' + A.d] = E.alternatives(ctx(), dd.slot, exclude, 4);
+        var fxd = mm.dishes.filter(function (z) { return z.fixed; })[0];
+        var cAlt = fxd ? ctx({ style: mm.dishes.length > 2 ? 'fixed_side_soup' : 'fixed_side', fixedMain: { name: fxd.name, base: fxd.base, mainId: fxd.mainId } }) : ctx();
+        V.alts[A.m + ':' + A.d] = E.alternatives(cAlt, dd.slot, exclude, 4);
         $('#results').innerHTML = renderResults(); break;
       }
       case 'pickAlt': { var ml = V.results.menus[+A.m]; var ak = A.m + ':' + A.d; ml.dishes[+A.d] = V.alts[ak][+A.a]; delete V.alts[ak]; recompute(ml); saveLast(); $('#results').innerHTML = renderResults(); break; }
       case 'closeAlt': delete V.alts[A.m + ':' + A.d]; $('#results').innerHTML = renderResults(); break;
-      case 'madeMenu': { var newOnes = []; V.results.menus[+A.m].dishes.forEach(function (d) { addHistory(d); if (V.lastAddNew) newOnes.push(d); }); if (newOnes.length && S.mode === 'fridge') consume(newOnes); else toast('「きろく」に入れました。あとで評価をつけてください', 3000); break; }
+      case 'madeMenu': {
+        var mMade = V.results.menus[+A.m]; var newOnes = [];
+        mMade.dishes.forEach(function (d) { addHistory(d); if (V.lastAddNew) newOnes.push(d); });
+        // 決まっている主菜は分量がわからないので、冷蔵庫から引かない（そのことを知らせる）
+        var fxMade = mMade.dishes.filter(function (d) { return d.fixed && (d.uses || []).length; })[0];
+        var noteMade = fxMade && S.mode === 'fridge' ? '決まっている主菜の分（' + fxMade.uses.map(function (id) { return short(E.ing(id).name); }).join('・') + '）は引いていません。使った分は量を押して直してください' : '';
+        var changed = newOnes.length && S.mode === 'fridge' ? consume(newOnes, noteMade) : false;
+        if (!changed) toast('「きろく」に入れました。' + (noteMade || 'あとで評価をつけてください'), noteMade ? 6000 : 3000);
+        break;
+      }
       case 'copyShop': { var ms = V.results.menus[+A.m]; var list = S.mode === 'omakase' ? shoppingList(ms) : ms.buys.map(short); copyText('買い物リスト\n' + list.map(function (x) { return '・' + x; }).join('\n')).then(function (ok) { toast(ok ? '買い物リストをコピーしました' : 'コピーできませんでした'); }); break; }
-      case 'aiPrompt': showPromptModal('ChatGPTに貼る文', E.aiPrompt(ctx())); break;
+      case 'aiPrompt': if (needFixedName()) break; showPromptModal('ChatGPTに貼る文', E.aiPrompt(ctx())); break;
       case 'copyAgain': if (V.lastPrompt) copyText(V.lastPrompt).then(function (ok) { toast(ok ? 'コピーしました' : 'コピーできませんでした'); }); break;
       case 'closeSheet': closeSheet(); break;
       case 'fav': {
@@ -909,6 +1009,11 @@
   document.addEventListener('input', function (ev) {
     var el = ev.target;
     if (el.id === 'manIn') V.manDraft = el.value;
+    if (el.id === 'fixIn') {
+      S.fixedMain.name = el.value;
+      if (!el.value.trim()) { S.fixedMain.baseTouched = false; S.fixedMain.mainTouched = false; }
+      save(); updateFixGuess();
+    }
     if (el.id === 'ingIn') {
       V.ingDraft = el.value;
       var words = el.value.split(/[、,，\s　]+/); var last = words[words.length - 1];
@@ -923,6 +1028,7 @@
     var el = ev.target;
     if (el.id === 'ingIn' && el.value.trim()) { ev.preventDefault(); addIngredients(el.value); V.ingDraft = ''; render(); var i2 = $('#ingIn'); if (i2) i2.focus(); }
     if (el.id === 'helpIn' && el.value.trim()) { ev.preventDefault(); askHelpText(el.value); }
+    if (el.id === 'fixIn') { ev.preventDefault(); el.blur(); }
     if (el.id === 'manIn' && el.value.trim()) { ev.preventDefault(); var bm = document.querySelector('[data-act="manAdd"]'); if (bm) bm.click(); }
     if ((el.id === 'avoidIn' || el.id === 'kidAvoidIn') && el.value.trim()) { ev.preventDefault(); var b = el.parentNode.querySelector('[data-act="addAvoid"]'); if (b) b.click(); }
   });
